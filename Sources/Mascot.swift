@@ -1,27 +1,19 @@
 import Cocoa
 import QuartzCore
 
-// The mascot is built only from rectangles (same idea as the Codrops article), in a
-// 1-unit grid where the body spans x 6...100 and the feet touch the ground at y = 84.
-// Everything is drawn procedurally every frame from the current mood + elapsed time.
+// The mascot is Kiro's ghost, drawn procedurally every frame from the current mood and the
+// time since that mood started. Everything lives in a 1-unit grid where the ghost is 72 wide,
+// 74 tall and hovers just above the ground line at y = 86.
 
 enum Mood: String { case idle, working, waiting, done }
 
-struct ArmPose { var dx: CGFloat = 0; var dy: CGFloat = 0; var rot: CGFloat = 0 }
 enum EyeStyle { case normal, focused, happy }
 
 struct Pose {
-    var gx: CGFloat = 0, gy: CGFloat = 0
-    var bodyDX: CGFloat = 0, bodyDY: CGFloat = 0, bodyRot: CGFloat = 0, bodySY: CGFloat = 1
+    var gx: CGFloat = 0, gy: CGFloat = 0                 // float offset (negative gy = higher)
+    var tilt: CGFloat = 0                                // degrees, about the ghost's bottom centre
+    var sx: CGFloat = 1, sy: CGFloat = 1                 // squash and stretch
     var eyeDX: CGFloat = 0, eyeDY: CGFloat = 0, blink: CGFloat = 1, eyes: EyeStyle = .normal
-    var lArm = ArmPose(), rArm = ArmPose()
-    var legRot: [CGFloat] = [0, 0, 0, 0]
-    var legSY: [CGFloat] = [1, 1, 1, 1]
-    var legLift: [CGFloat] = [0, 0, 0, 0]
-    var rArmHidden = false
-    var rArmReach: CGFloat = 0    // extra arm length out to the right (the arm stays rooted in the body)
-    var legUpperDX: CGFloat = 0
-    var legHipPivot = false       // walking: legs swing from the hip (and get clipped by the ground)   // two-part legs: feet stay planted, the upper part sways with the body
 }
 
 struct Scene {
@@ -34,52 +26,48 @@ struct Scene {
 // MARK: - Geometry & palette
 
 private enum G {
-    // Same proportions as the reference (Codrops article): one ~11-unit "pixel" grid.
-    // Outer legs line up with the body's edges; arms are leg-width blocks on each side.
-    static let body = CGRect(x: 11, y: 0, width: 85, height: 60)
-    // Hands are 22x22 squares centred on the body edge: at rest half is tucked inside the
-    // body (11 wide showing); when an arm moves, the whole square swings out.
-    static let lArm = CGRect(x: 0, y: 22, width: 22, height: 22)
-    static let rArm = CGRect(x: 85, y: 22, width: 22, height: 22)
-    static let lPivot = CGPoint(x: 11, y: 33)
-    static let rPivot = CGPoint(x: 96, y: 33)
-    static let eyeX: [CGFloat] = [20, 76]
-    static let eyeY: CGFloat = 12, eyeSize: CGFloat = 11
-    static let legX: [CGFloat] = [11, 32, 64, 85]
-    static let legW: CGFloat = 11, hip: CGFloat = 60, ground: CGFloat = 86
-    static let bodyPivot = CGPoint(x: 53.5, y: 60)
+    static let width: CGFloat = 72, height: CGFloat = 74
+    static let centerX: CGFloat = 53.5
+    static let left: CGFloat = centerX - width / 2
+    static let top: CGFloat = 8                          // top of the ghost at rest (its feet end at y = 82)
+    static let ground: CGFloat = 86
+    static let pivot = CGPoint(x: centerX, y: top + height)
+    // Eyes are tall ovals, in the ghost's own coordinates.
+    static let eyeX: [CGFloat] = [25, 47]
+    static let eyeY: CGFloat = 30
+    static let eyeW: CGFloat = 9, eyeH: CGFloat = 16
     // vertical units visible in the bar: -21 ... 89
     static let viewTop: CGFloat = -21, viewUnits: CGFloat = 110
 }
 
-private func rgb(_ v: UInt32) -> CGColor {
+private func rgb(_ v: UInt32, alpha: CGFloat = 1) -> CGColor {
     CGColor(srgbRed: CGFloat((v >> 16) & 0xFF) / 255, green: CGFloat((v >> 8) & 0xFF) / 255,
-            blue: CGFloat(v & 0xFF) / 255, alpha: 1)
+            blue: CGFloat(v & 0xFF) / 255, alpha: alpha)
 }
 
 private enum C {
-    static let clay = rgb(0xD97757)
-    static let eye = rgb(0x2A1B16)
-    static let wood = rgb(0x8A5A3B)
-    static let steel = rgb(0xA7AFB8)
-    static let steelDark = rgb(0x7D858F)
-    static let brick = rgb(0xC9B8A6)
-    static let brickNew = rgb(0xF0DCC4)
-    static let pole = rgb(0xD9D4CB)
-    static let gold = rgb(0xF2C14E)
-    static let ink = rgb(0x1E1E1E)
-    static let flagDark = rgb(0x4A4A4A)   // visible on the black Touch Bar
+    static let ghost = rgb(0xFFFFFF)
+    static let eye = rgb(0x1B1033)
+    static let purple = rgb(0x9046FF)              // Kiro purple
+    static let lavender = rgb(0xC4A8FF)
+    static let glow = rgb(0x9046FF, alpha: 0.35)
+    static let brick = rgb(0x7B3FE4)
+    static let brickNew = rgb(0xD9C6FF)
+    static let pole = rgb(0xFFFFFF)
     static let paper = rgb(0xF4F1EA)
-    static let confetti: [CGColor] = [0xD97757, 0xF2C14E, 0x6FB7E8, 0x8BD17C, 0xE86FA8, 0xF4F1EA].map(rgb)
+    static let flagDark = rgb(0x7B5CC4)            // visible on the black Touch Bar
+    static let spark: [CGColor] = [rgb(0xC4A8FF), rgb(0xFFFFFF)]
+    static let confetti: [CGColor] = [rgb(0x9046FF), rgb(0xE86FA8), rgb(0xC4A8FF)]
 }
 
-// MARK: - Easing / helpers (GSAP-style)
+// MARK: - Easing / helpers
 
 private func clamp01(_ x: Double) -> Double { min(1, max(0, x)) }
 private func seg(_ t: Double, _ a: Double, _ b: Double) -> Double { clamp01((t - a) / (b - a)) }
 private func power2Out(_ x: Double) -> Double { 1 - (1 - x) * (1 - x) }
 private func power2InOut(_ x: Double) -> Double { x < 0.5 ? 2 * x * x : 1 - pow(-2 * x + 2, 2) / 2 }
 private func power3In(_ x: Double) -> Double { x * x * x }
+private func sineOut(_ x: Double) -> Double { sin(x * .pi / 2) }
 private func lerp(_ a: Double, _ b: Double, _ k: Double) -> Double { a + (b - a) * k }
 private func rad(_ deg: CGFloat) -> CGFloat { deg * .pi / 180 }
 private func fmod(_ a: Double, _ b: Double) -> Double { let r = a.truncatingRemainder(dividingBy: b); return r < 0 ? r + b : r }
@@ -96,11 +84,9 @@ private struct LCG {
 
 // MARK: - Poses per mood
 
-private func breathe(_ p: inout Pose, _ t: Double) {
-    let b = sin(t * 2 * .pi / 2.8)
-    p.bodySY = 1 + 0.02 * CGFloat(b)
-    p.lArm.dy -= 0.7 * CGFloat(b)
-    p.rArm.dy -= 0.7 * CGFloat(b)
+/// A slow float, always on: the ghost never stands still.
+private func hover(_ p: inout Pose, _ t: Double) {
+    p.gy += CGFloat(2.5 * sin(t * 2 * .pi / 2.6))
 }
 
 private func blink(_ p: inout Pose, _ t: Double) {
@@ -108,200 +94,154 @@ private func blink(_ p: inout Pose, _ t: Double) {
     if bt > 3.56 || (Int(t / 3.7) % 3 == 2 && bt > 3.30 && bt < 3.42) { p.blink = 0.15 }
 }
 
-/// Lean left (k < 0) or right (k > 0): eyes, body and legs move in one beat.
-private func lean(_ p: inout Pose, _ k: Double) {
-    let a = CGFloat(abs(k)), s: CGFloat = k < 0 ? -1 : 1
-    p.eyeDX += 3 * s * a
-    p.bodyRot += 3 * s * a
-    p.bodyDX += 3 * s * a
-    p.bodyDY -= 5 * a
-    let rot: [CGFloat] = k < 0 ? [-7, -8, -8, -9] : [9, 8, 8, 7]
-    let sy: [CGFloat] = k < 0 ? [0.35, 0.3, 0.2, 0.15] : [0.15, 0.2, 0.3, 0.35]
-    for i in 0..<4 { p.legRot[i] += rot[i] * a; p.legSY[i] += sy[i] * a }
-}
-
-// Idle, based on the "Walking Claude" clip: look around (lean left, lean right), look down,
-// a small hop, then a crouched scuttle to the right where the lowered body pushes the legs
-// into the ground clip so only stubs show. Then the same on the other side, walking back.
-private let walkDistance: CGFloat = 70
-private let lookDuration = 3.4     // lean L, lean R, settle, look down, hop
-private let walkDuration = 1.5
-private let restDuration = 0.6      // short pause before looking around (walk starts at 4 s)
-private let restAfterWalk = 1.8    // breathe and blink after arriving
-private let idleHalf = restDuration + lookDuration + walkDuration + restAfterWalk
+// Idle: float and blink, look left and right, a little "boo" hop, then glide across the bar
+// leaning into the movement. Then the same on the other side, gliding back.
+private let glideDistance: CGFloat = 70
+private let lookDuration = 3.2
+private let glideDuration = 2.0
+private let restBefore = 0.8
+private let restAfter = 1.8
+private let idleHalf = restBefore + lookDuration + glideDuration + restAfter
 private let idleLoop = idleHalf * 2
-
-private func power3InOut(_ x: Double) -> Double { x < 0.5 ? 4 * x * x * x : 1 - pow(-2 * x + 2, 3) / 2 }
-private func sineOut(_ x: Double) -> Double { sin(x * .pi / 2) }
-private func power1InOut(_ x: Double) -> Double { power2InOut(x) * 0.5 + x * 0.5 }
 
 private func idlePose(_ t: Double) -> Pose {
     var p = Pose()
+    hover(&p, t)
     let lt = fmod(t, idleLoop)
     let goingBack = lt >= idleHalf
-    let u = goingBack ? lt - idleHalf : lt        // time within this half
-    let dir: CGFloat = goingBack ? -1 : 1         // walking direction for this half
-    let startX: CGFloat = goingBack ? walkDistance : 0
+    let u = goingBack ? lt - idleHalf : lt
+    let dir: CGFloat = goingBack ? -1 : 1
+    let startX: CGFloat = goingBack ? glideDistance : 0
     p.gx = startX
 
-    if u < restDuration {
-        // Quiet moment: breathe and blink.
-        breathe(&p, u)
+    if u < restBefore {
         blink(&p, t)
         return p
     }
-    let v = u - restDuration
+    let v = u - restBefore
     if v < lookDuration {
-        // Lean left, hold; lean right, hold; settle with eyes down; hop.
+        // Look left, look right, settle, then hop.
         var k = 0.0
         if v < 1.0 { k = -power2Out(seg(v, 0, 0.35)) }
         else if v < 2.0 { k = lerp(-1, 1, power2InOut(seg(v, 1.0, 1.35))) }
         else { k = 1 - power2Out(seg(v, 2.0, 2.3)) }
-        lean(&p, k)
+        p.eyeDX = CGFloat(5 * k)
+        p.tilt = CGFloat(3 * k)
+        p.gx += CGFloat(3 * k)
         if v < 2.3 { blink(&p, t) }
-        if v >= 2.3 { p.eyeDY = CGFloat(4 * power2Out(seg(v, 2.3, 2.45))) }  // look down
-        if v >= 2.55 && v < 2.65 {                                           // crouch, gathering
-            let c = power3In(seg(v, 2.55, 2.65))
-            p.bodyDY = CGFloat(8 * c); p.lArm.dy = CGFloat(4 * c); p.rArm.dy = CGFloat(4 * c)
-        } else if v >= 2.65 && v < 3.15 {                                    // the hop
-            let h = v < 2.9 ? sineOut(seg(v, 2.65, 2.9)) : 1 - power3In(seg(v, 2.9, 3.15))
-            p.gy = CGFloat(-14 * h)
-            p.gx += dir * CGFloat(6 * seg(v, 2.65, 3.15))
-        } else if v >= 3.15 {                                                // land low into the walk
-            let c = power2Out(seg(v, 3.15, 3.4))
-            p.gx += dir * 6
-            p.bodyDY = CGFloat(9 * c); p.lArm.dy = CGFloat(-2 * c); p.rArm.dy = CGFloat(-2 * c)
-            p.legHipPivot = true
-            p.eyeDY = CGFloat(4 * (1 - c))
-            p.eyeDX = 4 * dir * CGFloat(c)
+        if v >= 2.5 && v < 2.7 {                                   // crouch, gathering
+            let c = power3In(seg(v, 2.5, 2.7))
+            p.sy = CGFloat(1 - 0.08 * c); p.sx = CGFloat(1 + 0.05 * c)
+        } else if v >= 2.7 && v < 3.2 {                            // the hop
+            let h = v < 2.95 ? sineOut(seg(v, 2.7, 2.95)) : 1 - power3In(seg(v, 2.95, 3.2))
+            p.gy -= CGFloat(14 * h)
+            p.sy = CGFloat(1 + 0.06 * h); p.sx = CGFloat(1 - 0.04 * h)
+            p.eyeDY = CGFloat(-2 * h)
         }
         return p
     }
-    // Crouched scuttle: the body stays low, legs swing from the hip in alternating pairs.
     let w = v - lookDuration
-    if w < walkDuration {
-        let prog = power1InOut(seg(w, 0, walkDuration - 0.2))
-        p.gx += dir * (6 + (walkDistance - 6) * CGFloat(prog))
-        p.legHipPivot = true
-        let phase = w / 0.26 * 2 * .pi
-        let standUp = seg(w, walkDuration - 0.2, walkDuration)
-        let low = 9 * (1 - power2Out(standUp))
-        p.bodyDY = CGFloat(low + 1.5 * abs(sin(phase)) * (1 - standUp))
-        p.eyeDX = 4 * dir
-        for i in 0..<4 {
-            let s = sin(phase + (i % 2 == 0 ? 0 : .pi)) * (1 - standUp)
-            // Alternate pairs: one pair lifts clear of the ground while the other is planted.
-            // (The legs reach below the ground while crouched, so lift from the crouch depth.)
-            let up: CGFloat = s > 0.15 ? 7 : 0
-            p.legLift[i] = CGFloat(low) + up
-        }
-        p.lArm.dy = CGFloat(-2 * (1 - standUp)); p.rArm.dy = p.lArm.dy
+    if w < glideDuration {
+        // Glide: ease across, lean into it, stretch a little when moving fastest.
+        let prog = power2InOut(seg(w, 0, glideDuration - 0.2))
+        p.gx += dir * (glideDistance * CGFloat(prog))
+        let speed = sin(prog * .pi)
+        p.tilt = dir * CGFloat(8 * speed)
+        p.sx = CGFloat(1 + 0.04 * speed); p.sy = CGFloat(1 - 0.03 * speed)
+        p.eyeDX = dir * 5
+        blink(&p, t)
     } else {
-        p.gx = startX + dir * walkDistance
-        breathe(&p, w - walkDuration)
+        p.gx = startX + dir * glideDistance
         blink(&p, t)
     }
     return p
 }
 
-private let hammerPeriod = 0.72
-private let hammerImpact = 0.58
-
-private func hammerAngle(_ u: Double) -> Double {
-    if u < 0.34 { return lerp(95, -35, power2Out(u / 0.34)) }               // wind up
-    if u < 0.48 { return -35 - 5 * sin(.pi * (u - 0.34) / 0.14) }           // anticipation
-    if u < hammerImpact { return lerp(-35, 95, power3In((u - 0.48) / 0.10)) } // strike
-    return 95 - 10 * sin(.pi * (u - hammerImpact) / (hammerPeriod - hammerImpact)) // rebound
-}
+// Working: the ghost leans back, then pushes forward and a block lands on the wall.
+private let castPeriod = 0.72
+private let castImpact = 0.58
 
 private func workingPose(_ t: Double) -> Pose {
     var p = Pose()
-    let u = fmod(t, hammerPeriod)
-    let ang = hammerAngle(u)
-    p.rArm.rot = CGFloat(ang)
-    p.bodyRot = CGFloat((ang - 30) / 65 * 2.5)
-    p.bodyDX = CGFloat((ang - 30) / 65 * 1.5)
-    if u >= hammerImpact {
-        let k = 1 - (u - hammerImpact) / (hammerPeriod - hammerImpact)
-        p.bodySY = 1 - 0.05 * CGFloat(k)
-        p.lArm.dy = 2 * CGFloat(k)
+    let u = fmod(t, castPeriod)
+    p.eyes = .focused
+    p.eyeDX = 4
+    p.gy = CGFloat(-2 * sin(t * 2 * .pi / 1.4))
+    if u < 0.40 {                                            // wind up: lean back, stretch
+        let k = power2InOut(seg(u, 0, 0.40))
+        p.tilt = CGFloat(-5 * k); p.sy = CGFloat(1 + 0.04 * k); p.gy -= CGFloat(2 * k)
+    } else if u < castImpact {                               // push forward
+        let k = power3In(seg(u, 0.40, castImpact))
+        p.tilt = CGFloat(lerp(-5, 8, k)); p.sy = CGFloat(lerp(1.04, 1, k)); p.gy += CGFloat(lerp(-2, 1, k))
+    } else {                                                 // the block lands: squash, then settle
+        let k = seg(u, castImpact, castPeriod)
+        p.tilt = CGFloat(lerp(8, 0, power2Out(k)))
+        p.sy = CGFloat(1 - 0.07 * (1 - k)); p.sx = CGFloat(1 + 0.04 * (1 - k))
     }
-    p.eyes = .normal                 // eyes fully open while working
-    p.eyeDX = 3
-    p.rArmReach = 11                 // hammer arm is longer: reaches a full square out of the body
-    for i in 0..<4 { p.legRot[i] = p.bodyRot * 0.8 }
     return p
 }
 
+// Waiting: looks up at a question mark and bobs along with it.
 private func waitingPose(_ t: Double) -> Pose {
     var p = Pose()
-    breathe(&p, t)
+    hover(&p, t)
     blink(&p, t)
-    p.eyeDY = -2
-    // Shrug: both hands fully out (whole 22x22 squares, touching the body). They pop up with
-    // the shoulders, hang there a beat, then drop with a little overshoot bounce and rest.
+    p.eyeDY = -3
+    p.eyeDX = 2
     let u = fmod(t, 1.6)
-    var lift = 0.0                                   // + = up
+    var lift = 0.0                                                                // + = up
     if u < 0.14 { lift = power2Out(u / 0.14) }                                    // quick pop up
-    else if u < 0.55 { lift = 1 }                                                 // hold the shrug
+    else if u < 0.55 { lift = 1 }                                                 // hold
     else if u < 0.68 { lift = lerp(1, -0.45, power3In(seg(u, 0.55, 0.68))) }      // drop
     else if u < 0.84 { lift = lerp(-0.45, 0.15, power2Out(seg(u, 0.68, 0.84))) }  // bounce back up
     else if u < 0.96 { lift = lerp(0.15, 0, power2InOut(seg(u, 0.84, 0.96))) }    // settle
-    p.lArm.dx = -11
-    p.rArm.dx = 11
-    let handsLower: CGFloat = 9                      // whole shrug sits lower on the body
-    p.lArm.dy += handsLower - CGFloat(8 * lift)
-    p.rArm.dy += handsLower - CGFloat(8 * lift)
-    p.bodyDY -= CGFloat(3 * max(0, lift))            // shoulders come up with the hands
-    p.eyeDY -= CGFloat(1 * max(0, lift))
+    p.gy -= CGFloat(5 * lift)
+    p.sy = CGFloat(1 + 0.04 * lift)
+    p.sx = CGFloat(1 - 0.02 * lift)
+    p.tilt = CGFloat(4 * sin(max(0, (u - 0.16) / 0.39) * 2 * .pi)) * CGFloat(u < 0.55 ? 1 : 0)
     return p
 }
 
-private let celebrateDuration = 3.0   // three full stomp cycles (24 frames x 125 ms)
-private let stompFrame = 0.125
+// Done: three seconds of happy hopping with confetti, then the ghost waves a flag.
+private let celebrateDuration = 3.0
+private let hopCycle = 1.0           // two hops per cycle, leaning one way then the other
+private let burstFrame = 0.125
 
-private func stompPose(_ f: Int) -> Pose {
+private func hopPose(_ t: Double) -> Pose {
     var p = Pose()
     p.eyes = .happy
-    let m: CGFloat = f >= 4 ? -1 : 1     // frames 4...7 mirror 0...3
-    switch f % 4 {
-    case 0:
-        p.bodyRot = -6 * m; p.bodyDX = -3 * m
-        if m > 0 { p.lArm.rot = 70; p.rArm.rot = 10; p.legLift = [0, 0, 6, 6] }
-        else { p.rArm.rot = -70; p.lArm.rot = -10; p.legLift = [6, 6, 0, 0] }
-    case 1:
-        p.gy = -11; p.bodySY = 1.04; p.lArm.rot = 78; p.rArm.rot = -78
-    case 2:
-        p.gy = -4; p.lArm.rot = 50; p.rArm.rot = -50
-    default:
-        p.bodySY = 0.92; p.lArm.rot = 20; p.rArm.rot = -20
-    }
+    let ph = fmod(t, hopCycle) / hopCycle
+    let s = abs(sin(ph * 2 * .pi))              // 0 on the ground, 1 at the top of the hop
+    let lean = sin(ph * 2 * .pi)
+    let air = min(1, s * 3)                     // squash when close to the ground
+    p.gy = CGFloat(-16 * s)
+    p.tilt = CGFloat(-8 * (ph < 0.5 ? 1 : -1)) * CGFloat(s)
+    p.sy = CGFloat(0.9 + 0.16 * air)
+    p.sx = CGFloat(1.05 - 0.07 * air)
+    p.gx = CGFloat(2 * lean)
     return p
 }
 
-// Flag waver, matched to the reference clip: the pole always stays vertical and the flag is
-// a sequence of drawn poses (edge-on, streaming right, streaming left, up-left), one per
-// 80 ms. The hand pulls against the flag, the body sways opposite to it (feet planted), and
-// the low left hand drops when the body shifts left. The first three poses (the flag rising)
-// play once, then the loop repeats.
+// The flag is a sequence of drawn poses (edge-on, streaming right, streaming left, up-left),
+// one per 80 ms. The first three (the flag rising) play once, then the loop repeats.
 private let flagFrame = 0.08
 private enum FlagShape { case limp, half, edge, right, left, leftHigh }
-private struct FlagKey { let shape: FlagShape; let sway: CGFloat; let hand: CGFloat; let lhand: CGFloat }
+private struct FlagKey { let shape: FlagShape; let sway: CGFloat }
 private let flagRise: [FlagKey] = [
-    FlagKey(shape: .limp, sway: 0, hand: 0, lhand: 0),
-    FlagKey(shape: .half, sway: 0, hand: 0, lhand: 0),
-    FlagKey(shape: .edge, sway: -2, hand: -1, lhand: 0),
+    FlagKey(shape: .limp, sway: 0),
+    FlagKey(shape: .half, sway: 0),
+    FlagKey(shape: .edge, sway: -2),
 ]
 private let flagLoop: [FlagKey] = [
-    FlagKey(shape: .right, sway: -5, hand: -3, lhand: 4),
-    FlagKey(shape: .right, sway: -5, hand: -4, lhand: 4),
-    FlagKey(shape: .edge, sway: 0, hand: 0, lhand: 0),
-    FlagKey(shape: .edge, sway: 0, hand: 0, lhand: 0),
-    FlagKey(shape: .left, sway: 4, hand: 3, lhand: 0),
-    FlagKey(shape: .left, sway: 4, hand: 4, lhand: 0),
-    FlagKey(shape: .leftHigh, sway: 4, hand: 5, lhand: 0),
-    FlagKey(shape: .leftHigh, sway: 0, hand: 5, lhand: 0),
-    FlagKey(shape: .edge, sway: 0, hand: 0, lhand: 0),
+    FlagKey(shape: .right, sway: -5),
+    FlagKey(shape: .right, sway: -5),
+    FlagKey(shape: .edge, sway: 0),
+    FlagKey(shape: .edge, sway: 0),
+    FlagKey(shape: .left, sway: 4),
+    FlagKey(shape: .left, sway: 4),
+    FlagKey(shape: .leftHigh, sway: 4),
+    FlagKey(shape: .leftHigh, sway: 0),
+    FlagKey(shape: .edge, sway: 0),
 ]
 
 private func flagKey(_ tf: Double) -> FlagKey {
@@ -311,19 +251,15 @@ private func flagKey(_ tf: Double) -> FlagKey {
 
 private func flagPose(_ tf: Double) -> Pose {
     var p = Pose()
+    hover(&p, tf)
     let k = flagKey(tf)
     p.eyes = .happy
-    p.rArmHidden = true
-    p.bodyDX = k.sway
-    p.legUpperDX = k.sway
-    p.lArm.dx = -11                            // left hand fully out: the whole 22x22 square
-    p.lArm.dy = 10 + k.lhand
+    p.tilt = k.sway * 0.8                       // sways along with the flag
     return p
 }
 
 /// Flag cells for a pose as (column, row): column 0 is the pole, negative is left;
-/// row 0 is level with the top of the pole and rows grow downwards. Outlines traced from
-/// the reference clip (cells are ~0.4 of a leg wide, the flag ~11 cells across).
+/// row 0 is level with the top of the pole and rows grow downwards.
 private func flagCells(_ shape: FlagShape) -> [(Int, Int)] {
     var cells: [(Int, Int)] = []
     func column(_ c: Int, _ top: Int, _ bottom: Int, ragged: Bool = false) {
@@ -360,7 +296,7 @@ private func flagCells(_ shape: FlagShape) -> [(Int, Int)] {
 /// How far up the view reaches: zooms out for the flag so the pole fits in the 30 pt bar.
 private func viewTop(_ sc: Scene) -> CGFloat {
     guard sc.mood == .done else { return G.viewTop }
-    let celebrateTop: CGFloat = -80     // room for the reaching hand and the confetti
+    let celebrateTop: CGFloat = -80     // room for the hop and the confetti
     if sc.t <= celebrateDuration { return celebrateTop }
     return CGFloat(lerp(Double(celebrateTop), -38, power2InOut(seg(sc.t - celebrateDuration, 0, 0.35))))
 }
@@ -373,7 +309,7 @@ enum Renderer {
         let s0 = bounds.height / G.viewUnits
         let top = viewTop(scene)
         let s = bounds.height / (G.ground + 3 - top)
-        let keepCentre = G.body.midX * (s0 - s)     // zooming keeps the mascot centred where it was
+        let keepCentre = G.centerX * (s0 - s)       // zooming keeps the mascot centred where it was
         let x0: CGFloat = (compact ? bounds.minX + 2 + 10 * s0 : bounds.minX + 8 + 22 * s0) + keepCentre
 
         if !compact {
@@ -394,98 +330,66 @@ enum Renderer {
         case .idle:
             var p = idlePose(t)
             if compact { p.gx = 0 }
-            drawMascot(c, p)
+            drawGhost(c, p)
 
         case .waiting:
-            let p = waitingPose(t)
-            drawMascot(c, p)
+            drawGhost(c, waitingPose(t))
             drawBubble(c, t)
 
         case .working:
             if !compact { drawWall(c, t) }
-            drawMascot(c, workingPose(t), prop: drawHammer)
+            drawGhost(c, workingPose(t))
             drawSparks(c, t)
+            drawTwinkles(c, t)
 
         case .done:
-            drawConfetti(c, t)      // behind the mascot
+            drawConfetti(c, t)      // behind the ghost
             if t < celebrateDuration {
-                drawStompSprite(c, Int(t / stompFrame) % 8)
+                drawGhost(c, hopPose(t))
             } else {
                 let tf = t - celebrateDuration
-                drawMascot(c, flagPose(tf), bodyProp: { c in drawFlag(c, tf) })
+                drawFlag(c, tf)
+                drawGhost(c, flagPose(tf))
             }
         }
     }
 
-    // MARK: Mascot
+    // MARK: Ghost
 
-    private static func applyArm(_ c: CGContext, _ a: ArmPose, pivot: CGPoint) {
-        c.translateBy(x: a.dx, y: a.dy)
-        c.translateBy(x: pivot.x, y: pivot.y)
-        c.rotate(by: rad(a.rot))
-        c.translateBy(x: -pivot.x, y: -pivot.y)
+    /// The ghost's outline, in its own coordinates (0...72 by 0...74): a round head, straight
+    /// sides and three rounded feet.
+    private static func traceGhost(_ c: CGContext) {
+        c.beginPath()
+        c.move(to: CGPoint(x: 0, y: 38))
+        c.addCurve(to: CGPoint(x: 36, y: 0), control1: CGPoint(x: 0, y: 17), control2: CGPoint(x: 16, y: 0))
+        c.addCurve(to: CGPoint(x: 72, y: 38), control1: CGPoint(x: 56, y: 0), control2: CGPoint(x: 72, y: 17))
+        c.addLine(to: CGPoint(x: 72, y: 66))
+        c.addQuadCurve(to: CGPoint(x: 48, y: 66), control: CGPoint(x: 60, y: 82))
+        c.addQuadCurve(to: CGPoint(x: 24, y: 66), control: CGPoint(x: 36, y: 82))
+        c.addQuadCurve(to: CGPoint(x: 0, y: 66), control: CGPoint(x: 12, y: 82))
+        c.closePath()
     }
 
-    private static func applyBody(_ c: CGContext, _ p: Pose) {
-        c.translateBy(x: p.bodyDX, y: p.bodyDY)
-        c.translateBy(x: G.bodyPivot.x, y: G.bodyPivot.y)
-        c.rotate(by: rad(p.bodyRot))
-        c.scaleBy(x: 1, y: p.bodySY)
-        c.translateBy(x: -G.bodyPivot.x, y: -G.bodyPivot.y)
-    }
+    static func drawGhost(_ c: CGContext, _ p: Pose) {
+        // Soft glow on the ground: smaller the higher the ghost floats.
+        let lift = max(0, -p.gy)
+        let glowW = max(20, 54 - lift * 1.2)
+        c.saveGState()
+        c.setFillColor(C.glow)
+        c.fillEllipse(in: CGRect(x: G.centerX + p.gx - glowW / 2, y: G.ground - 3, width: glowW, height: 5))
+        c.restoreGState()
 
-    static func drawMascot(_ c: CGContext, _ p: Pose, prop: ((CGContext) -> Void)? = nil,
-                           bodyProp: ((CGContext) -> Void)? = nil) {
         c.saveGState()
         c.translateBy(x: p.gx, y: p.gy)
-
-        // Legs pivot at the feet and are clipped at the ground so stretching never pokes through.
-        c.saveGState()
-        c.clip(to: CGRect(x: -60, y: -80, width: 300, height: 80 + G.ground))
-        c.setFillColor(C.clay)
-        for i in 0..<4 {
-            c.saveGState()
-            if p.legHipPivot {
-                c.translateBy(x: G.legX[i] + G.legW / 2, y: G.hip + p.bodyDY)
-                c.rotate(by: rad(p.legRot[i]))
-                let len = G.ground - G.hip - p.legLift[i]
-                c.fill(CGRect(x: -G.legW / 2, y: -6, width: G.legW, height: len + 6))
-                c.restoreGState()
-                continue
-            }
-            c.translateBy(x: G.legX[i] + G.legW / 2, y: G.ground)
-            c.rotate(by: rad(p.legRot[i]))
-            c.scaleBy(x: 1, y: p.legSY[i])
-            let full = G.ground - G.hip + 6
-            if p.legUpperDX != 0 {
-                let foot: CGFloat = 9
-                c.fill(CGRect(x: -G.legW / 2, y: -foot, width: G.legW, height: foot))
-                c.fill(CGRect(x: -G.legW / 2 + p.legUpperDX, y: -full, width: G.legW, height: full - foot + 0.5))
-            } else {
-                c.fill(CGRect(x: -G.legW / 2, y: -full, width: G.legW, height: full - p.legLift[i]))
-            }
-            c.restoreGState()
-        }
-        c.restoreGState()
-
-        c.saveGState()
-        applyBody(c, p)
-        c.setFillColor(C.clay)
-        var arms = [(p.lArm, G.lArm, G.lPivot)]
-        if !p.rArmHidden {
-            var r = G.rArm; r.size.width += p.rArmReach
-            arms.append((p.rArm, r, G.rPivot))
-        }
-        for (arm, rect, pivot) in arms {
-            c.saveGState(); applyArm(c, arm, pivot: pivot); c.fill(rect); c.restoreGState()
-        }
-        c.fill(G.body)
+        c.translateBy(x: G.pivot.x, y: G.pivot.y)
+        c.rotate(by: rad(p.tilt))
+        c.scaleBy(x: p.sx, y: p.sy)
+        c.translateBy(x: -G.pivot.x, y: -G.pivot.y)
+        c.translateBy(x: G.left, y: G.top)
+        traceGhost(c)
+        c.setFillColor(C.ghost)
+        c.fillPath()
         drawEyes(c, p)
-        bodyProp?(c)
-        if let prop {
-            c.saveGState(); applyArm(c, p.rArm, pivot: G.rPivot); prop(c); c.restoreGState()
-        }
-        c.restoreGState()
         c.restoreGState()
     }
 
@@ -496,75 +400,57 @@ enum Renderer {
             let x = ex + p.eyeDX, y = G.eyeY + p.eyeDY
             switch p.eyes {
             case .normal:
-                let h = G.eyeSize * p.blink
-                c.fill(CGRect(x: x, y: y + (G.eyeSize - h) / 2, width: G.eyeSize, height: h))
+                let h = G.eyeH * p.blink
+                c.fillEllipse(in: CGRect(x: x - G.eyeW / 2, y: y - h / 2, width: G.eyeW, height: h))
             case .focused:
-                c.fill(CGRect(x: x, y: y + 3, width: G.eyeSize, height: 6))
+                let h = 10 * p.blink
+                c.fillEllipse(in: CGRect(x: x - G.eyeW / 2, y: y + 2 - h / 2, width: G.eyeW, height: h))
             case .happy:
-                // Pixel ^ made of 6-unit blocks: a bar with a block under each end.
-                // Nudged slightly towards the middle of the face.
-                // Centred 22 units either side of the middle of the face.
-                let cx = (ex < G.body.midX ? G.body.midX - 24 : G.body.midX + 24) + p.eyeDX
-                let topGap: CGFloat = 8.5
-                let hy = G.body.minY + topGap + p.eyeDY
-                c.fill(CGRect(x: cx - 6, y: hy, width: 12, height: 6))
-                c.fill(CGRect(x: cx - 12, y: hy + 6, width: 6, height: 6))
-                c.fill(CGRect(x: cx + 6, y: hy + 6, width: 6, height: 6))
+                // A "^" for each eye.
+                c.setLineWidth(4.5)
+                c.setLineCap(.round)
+                c.setLineJoin(.round)
+                c.beginPath()
+                c.move(to: CGPoint(x: x - 6, y: y + 3))
+                c.addLine(to: CGPoint(x: x, y: y - 4))
+                c.addLine(to: CGPoint(x: x + 6, y: y + 3))
+                c.strokePath()
             }
         }
     }
 
-    // MARK: Props (drawn in right-arm space; hand is around x 98...116, y 26...42)
-
-    private static func drawHammer(_ c: CGContext) {
-        // Drawn for the long (reaching) arm: the hand end is at x 107...118.
-        c.setFillColor(C.wood)
-        c.fill(CGRect(x: 110, y: 4, width: 5, height: 30))
-        c.setFillColor(C.steel)
-        c.fill(CGRect(x: 101, y: -4, width: 23, height: 11))
-        c.setFillColor(C.steelDark)
-        c.fill(CGRect(x: 119, y: -4, width: 5, height: 11))
-        // The whole arm is drawn again on top, from inside the body to the hand, so it stays
-        // joined to the body however far it swings (no gap at the shoulder).
-        c.setFillColor(C.clay)
-        c.fill(CGRect(x: G.rArm.minX, y: G.rArm.minY, width: G.rArm.width + 11, height: G.rArm.height))
+    /// A four-pointed star.
+    private static func drawStar(_ c: CGContext, x: CGFloat, y: CGFloat, r: CGFloat) {
+        guard r > 0.5 else { return }
+        let n = r * 0.28
+        c.beginPath()
+        c.move(to: CGPoint(x: x, y: y - r))
+        c.addLine(to: CGPoint(x: x + n, y: y - n))
+        c.addLine(to: CGPoint(x: x + r, y: y))
+        c.addLine(to: CGPoint(x: x + n, y: y + n))
+        c.addLine(to: CGPoint(x: x, y: y + r))
+        c.addLine(to: CGPoint(x: x - n, y: y + n))
+        c.addLine(to: CGPoint(x: x - r, y: y))
+        c.addLine(to: CGPoint(x: x - n, y: y - n))
+        c.closePath()
+        c.fillPath()
     }
 
-    /// Drawn in body space: raised hand on the body's top-right corner, a vertical pole, and
-    /// the flag as 5-unit checker cells (white and grey, since the Touch Bar is black).
-    private static func drawFlag(_ c: CGContext, _ tf: Double) {
-        let k = flagKey(tf)
-        let g: CGFloat = 6.5                     // big flag cells, fewer of them
-        // Hand sticks out of the body's right side at arm height, gripping the pole.
-        let handTop: CGFloat = G.rArm.minY
-        let hx = G.rArm.minX + k.hand
-        c.setFillColor(C.clay)
-        c.fill(CGRect(x: hx, y: handTop, width: G.rArm.width, height: G.rArm.height))
+    // MARK: Props and effects
 
-        // When the flag whips up-left, the top of the pole kicks one cell out to the right of
-        // the part in the hand, leaving a step in the pole (as in the reference).
-        let poleX = hx + 15
-        let topShift: CGFloat = k.shape == .leftHigh ? g : 0
-        let poleTopY: CGFloat = handTop - 7 * g
-        for (col, row) in flagCells(k.shape) {
-            c.setFillColor((row + col) % 2 == 0 ? C.paper : C.flagDark)
-            c.fill(CGRect(x: poleX + topShift + CGFloat(col) * g, y: poleTopY + CGFloat(row) * g,
-                          width: g, height: g))
-        }
-        c.setFillColor(rgb(0xFFFFFF))   // white pole
-        var y = poleTopY
-        while y < handTop {
-            let lower = y >= handTop - 3 * g
-            c.fill(CGRect(x: lower ? poleX : poleX + topShift, y: y, width: g, height: g + 0.3))
-            y += g
+    /// Twinkling stars around the ghost while it works.
+    private static func drawTwinkles(_ c: CGContext, _ t: Double) {
+        let spots: [(CGFloat, CGFloat, Double)] = [(4, 14, 0), (106, 4, 1.7), (104, 54, 3.1), (6, 60, 4.4)]
+        for (i, s) in spots.enumerated() {
+            let k = abs(sin(t * 3.2 + s.2))
+            c.setFillColor(C.spark[i % 2])
+            drawStar(c, x: s.0, y: s.1, r: CGFloat(7 * k))
         }
     }
 
-    // MARK: World effects
-
+    /// Wall of blocks the ghost is building: one lands on every second push, then it starts over.
     private static func drawWall(_ c: CGContext, _ t: Double) {
-        // A brick lands every second hammer strike; the wall resets after 16 bricks.
-        let strikes = t < hammerImpact ? 0 : Int((t - hammerImpact) / hammerPeriod) + 1
+        let strikes = t < castImpact ? 0 : Int((t - castImpact) / castPeriod) + 1
         let n = (strikes / 2) % 17
         for i in 0..<n {
             let row = i / 4, col = i % 4
@@ -572,7 +458,7 @@ enum Renderer {
             let x = 135 + CGFloat(col) * 13 + (row % 2 == 1 ? 6 : 0)
             var color = C.brick
             if i == n - 1 {
-                let landed = hammerImpact + Double(2 * n - 1) * hammerPeriod
+                let landed = castImpact + Double(2 * n - 1) * castPeriod
                 let k = clamp01((t - landed) / 0.16)
                 y -= CGFloat(14 * (1 - k) * (1 - k))
                 if t - landed < 0.5 { color = C.brickNew }
@@ -583,9 +469,9 @@ enum Renderer {
     }
 
     private static func drawSparks(_ c: CGContext, _ t: Double) {
-        guard t >= hammerImpact else { return }
-        let k = Int((t - hammerImpact) / hammerPeriod)
-        let age = t - (hammerImpact + Double(k) * hammerPeriod)
+        guard t >= castImpact else { return }
+        let k = Int((t - castImpact) / castPeriod)
+        let age = t - (castImpact + Double(k) * castPeriod)
         guard age < 0.26 else { return }
         var rng = LCG(k)
         for i in 0..<6 {
@@ -593,73 +479,32 @@ enum Renderer {
             let v = 90 + 80 * rng.next()
             let x = 133 + cos(ang) * v * age
             let y = 52 + sin(ang) * v * age + 260 * age * age
-            c.setFillColor(i % 2 == 0 ? C.gold : C.paper)
+            c.setFillColor(i % 2 == 0 ? C.lavender : C.paper)
             let sz: CGFloat = age < 0.15 ? 4 : 3
             c.fill(CGRect(x: (x / 2).rounded() * 2, y: (y / 2).rounded() * 2, width: sz, height: sz))
         }
     }
 
-    // MARK: Celebration (sprite frames measured from the reference clip)
-
-    /// One stomp frame. Drawn on the reference's pixel grid: P = one leg width, x in pixels
-    /// from the body's left edge, y in pixels up from the ground. Frames: 0 squat, 1-3 reach
-    /// up-right (the tilt is drawn as half-pixel steps, not a rotation), 4 squat, 5-7 mirrored.
-    private static func drawStompSprite(_ c: CGContext, _ frame: Int) {
-        let P: CGFloat = G.legW
-        let mirrored = frame >= 5
-        let f = frame >= 4 ? frame - 4 : frame
-        func px(_ x: CGFloat) -> CGFloat { mirrored ? 8 - x : x }
-        // Pieces are collected and filled as one shape, so touching columns have no seams.
-        var rects: [CGRect] = []
-        func cell(_ x0: CGFloat, _ y0: CGFloat, _ x1: CGFloat, _ y1: CGFloat) {
-            let a = px(x0), b = px(x1)
-            rects.append(CGRect(x: G.body.minX + min(a, b) * P, y: G.ground - y1 * P,
-                                width: abs(b - a) * P, height: (y1 - y0) * P))
+    /// A flagpole planted beside the ghost, with the flag as 6.5-unit checker cells (white and
+    /// violet, since the Touch Bar is black).
+    private static func drawFlag(_ c: CGContext, _ tf: Double) {
+        let k = flagKey(tf)
+        let g: CGFloat = 6.5
+        let poleX: CGFloat = 112
+        let poleTopY: CGFloat = -30
+        for (col, row) in flagCells(k.shape) {
+            c.setFillColor((row + col) % 2 == 0 ? C.paper : C.flagDark)
+            c.fill(CGRect(x: poleX + CGFloat(col) * g, y: poleTopY + CGFloat(row) * g, width: g, height: g))
         }
-        var eyes: [(CGFloat, CGFloat)] = []
-        if f == 0 {
-            // Squat: low body, both hands straight out as full squares, stubby legs.
-            for lx in [0, 2, 5, 7] as [CGFloat] { cell(lx, 0, lx + 1, 1.5) }
-            cell(0, 1, 8, 6.75)
-            cell(-2, 1.75, 0, 3.75)
-            cell(8, 1.75, 10, 3.75)
-            eyes = [(0.9, 3.75), (5.9, 3.75)]
-        } else {
-            let reachHigh = f == 2
-            let lift: CGFloat = f == 3 ? 0.3 : (f == 2 ? 0.3 : 0)   // stomp: far legs leave the ground
-            let drop: CGFloat = reachHigh ? -0.25 : 0
-            // Legs: near pair planted, far pair (under the raised hand) a little shorter.
-            cell(0, 0, 1, 2.6); cell(2, 0, 3, 2.6)
-            cell(5, lift, 6, 3.1); cell(7, lift, 8, 3.1)
-            // Body columns step up towards the raised hand.
-            cell(0, 2.33 + drop, 2, 8.5 + drop)
-            cell(2, 2.33 + drop, 4, 9.0 + drop)
-            cell(4, 2.8 + drop, 8, 9.5 + drop)
-            // Raised hand: a tall block on the top corner; angled further out when reaching high.
-            if reachHigh {
-                cell(7.5, 8.2, 8, 9.6)
-                cell(7.9, 8.25, 9.5, 10.45)
-                cell(8, 7.9, 9.0, 8.3)
-                cell(8, 7.6, 8.5, 7.95)
-            } else {
-                cell(7.75, 7.5, 9.75, 10.4)
-            }
-            // Other hand sticks straight out (lower on the high reach).
-            if reachHigh { cell(-2, 2.9, 0, 4.9) } else { cell(-2, 4.25, 0, 6.3) }
-            eyes = [(0.9, 6.45 + drop), (6.0, 7.5 + drop)]
-        }
-        c.setFillColor(C.clay)
-        c.beginPath(); c.addRects(rects); c.fillPath()
-        rects.removeAll()
-        for (ex, ey) in eyes { cell(ex, ey, ex + 1, ey + 1) }
-        c.setFillColor(C.eye)
-        c.beginPath(); c.addRects(rects); c.fillPath()
+        c.setFillColor(C.pole)
+        c.fill(CGRect(x: poleX, y: poleTopY, width: g, height: G.ground - poleTopY))
     }
 
-    /// Confetti burst sprite, transcribed from the reference's 8 frames. Each frame is a fixed
-    /// scatter of 12 px squares (pairs make the bars and diagonals) in a 235 px cell: a tight
-    /// cluster that spreads, drifts down and thins out to one dot. The whole cell moves through
-    /// the air with the article's particleYOffsets. 0 = orange, 1 = pink, 2 = blue.
+    // MARK: Celebration
+
+    /// Confetti burst sprite: each frame is a fixed scatter of 12 px squares (pairs make the bars
+    /// and diagonals) in a 235 px cell: a tight cluster that spreads, drifts down and thins out to
+    /// one dot. The whole cell moves through the air with `burstY`. 0, 1 and 2 index `confetti`.
     private static let burstY: [CGFloat] = [-65, -72, -76, -70, -58, -42, -22, 0]
     private static let burstFrames: [[(CGFloat, CGFloat, Int)]] = [
         [(43, 39, 0), (55, 39, 0), (103, 44, 1), (91, 56, 1), (18, 72, 2), (18, 84, 2),
@@ -680,34 +525,33 @@ enum Renderer {
         [(17, 149, 0), (147, 176, 1)],
         [(17, 203, 1)],
     ]
-    private static let confettiColors: [CGColor] = [rgb(0xD97757), rgb(0xC46686), rgb(0x6A9BCC)]
 
     private static func drawConfetti(_ c: CGContext, _ t: Double) {
-        // Burst 1 fires one frame in, when the right hand is up; burst 2 (mirrored, from the
-        // left) fires six frames in, at the opposite stomp. Each repeats every 8 frames.
-        let cycle = 8 * stompFrame
-        let k: CGFloat = 0.42                      // reference px -> mascot units (square ~ half a leg)
+        // Burst 1 fires one frame in; burst 2 (mirrored, from the left) fires six frames in.
+        // Each repeats every 8 frames.
+        let cycle = 8 * burstFrame
+        let k: CGFloat = 0.42                      // reference px -> mascot units
         let cellW = 235 * k
         let sq = 12 * k
-        for (delay, mirrored) in [(stompFrame, false), (6 * stompFrame, true)] {
+        for (delay, mirrored) in [(burstFrame, false), (6 * burstFrame, true)] {
             guard t >= delay else { continue }
             let n = floor((t - delay) / cycle)
             let start = delay + n * cycle
             guard start < celebrateDuration else { continue }
-            let frame = Int((t - start) / stompFrame)
+            let frame = Int((t - start) / burstFrame)
             guard frame < 8 else { continue }
-            let cellX = mirrored ? G.body.midX + 15 - cellW : G.body.midX - 15
+            let cellX = mirrored ? G.centerX + 15 - cellW : G.centerX - 15
             let cellY: CGFloat = -40 + burstY[frame] * 0.6
             for (x, y, col) in burstFrames[frame] {
                 let lx = mirrored ? cellW - x * k - sq : x * k      // scale(-1, 1) for burst 2
-                c.setFillColor(confettiColors[col])
+                c.setFillColor(C.confetti[col])
                 c.fill(CGRect(x: cellX + lx, y: cellY + y * k, width: sq, height: sq))
             }
         }
     }
 
-    /// Pixel "?" in the mascot's orange, synced to the shrug: it pops up and tips over as the
-    /// hands go up, wobbles while the shrug is held, and lands with a little bounce.
+    /// Pixel "?" in Kiro purple, synced to the bob: it pops up and tips over, wobbles while the
+    /// ghost is up, and lands with a little bounce.
     private static let questionGlyph = [
         ".###.",
         "#...#",
@@ -726,12 +570,12 @@ enum Renderer {
         else if u < 0.86 { hop = lerp(-0.25, 0, power2Out(seg(u, 0.7, 0.86))) }       // bounce
         let px: CGFloat = 4
         let w = px * 5, h = px * 7
-        let origin = CGPoint(x: 114, y: -12 - CGFloat(hop) * 5)
+        let origin = CGPoint(x: 100, y: -12 - CGFloat(hop) * 5)
         c.saveGState()
         c.translateBy(x: origin.x + w / 2, y: origin.y + h)          // tip from the bottom dot
         c.rotate(by: rad(CGFloat(tilt)))
         c.translateBy(x: -w / 2, y: -h)
-        c.setFillColor(C.clay)
+        c.setFillColor(C.lavender)
         var rects: [CGRect] = []
         for (r, row) in questionGlyph.enumerated() {
             for (col, ch) in row.enumerated() where ch == "#" {
@@ -740,32 +584,5 @@ enum Renderer {
         }
         c.beginPath(); c.addRects(rects); c.fillPath()
         c.restoreGState()
-    }
-
-    // MARK: Text
-
-    static var workingTitleWidth: CGFloat = 82
-
-    private static func drawText(_ sc: Scene, x: CGFloat, maxX: CGFloat, bounds: CGRect) {
-        let title = NSAttributedString(string: sc.title, attributes: [
-            .font: NSFont.systemFont(ofSize: 14, weight: .semibold),
-            .foregroundColor: NSColor.white,
-        ])
-        let para = NSMutableParagraphStyle()
-        para.lineBreakMode = .byTruncatingTail
-        let sub = NSAttributedString(string: sc.subtitle, attributes: [
-            .paragraphStyle: para,
-            .font: NSFont.systemFont(ofSize: 12, weight: .regular),
-            .foregroundColor: NSColor(white: 1, alpha: 0.6),
-        ])
-        let th = title.size().height
-        let y = bounds.midY - th / 2
-        title.draw(at: NSPoint(x: x, y: y))
-        // While working, the subtitle sits after a fixed column (wide enough for the longest
-        // spinner verb plus "..."), so it doesn't jump as the words and dots change.
-        let titleCol = sc.mood == .working ? workingTitleWidth : title.size().width
-        let subX = x + titleCol + 10
-        sub.draw(with: NSRect(x: subX, y: y + (th - sub.size().height) / 2 + 0.5, width: max(0, maxX - subX), height: sub.size().height),
-                 options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
     }
 }

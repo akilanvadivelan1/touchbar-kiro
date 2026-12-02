@@ -40,12 +40,12 @@ enum PrivateTouchBar {
     }
 }
 
-// MARK: - Status model (reads the files the Claude Code hook writes)
+// MARK: - Status model (reads the files the Kiro hook writes)
 
 final class StatusModel {
-    struct Session { var id: String; var state: String; var since: Double; var workStart: Double; var updated: Double; var tool: String }
+    struct Session { var id: String; var state: String; var since: Double; var workStart: Double; var updated: Double; var tools: Int; var tool: String }
 
-    static let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude/claudebar/sessions")
+    static let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".kiro/touchbar/sessions")
     static let doneHold: Double = 60         // wave the flag this long, then go back to idle
     static let staleWorking: Double = 20 * 60
 
@@ -90,10 +90,12 @@ final class StatusModel {
         for f in files where !f.hasPrefix(".") {
             let url = dir.appendingPathComponent(f)
             guard let s = try? String(contentsOf: url, encoding: .utf8) else { continue }
-            let parts = s.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: " ", maxSplits: 4).map(String.init)
-            guard parts.count >= 4, let since = Double(parts[1]), let ws = Double(parts[2]), let up = Double(parts[3]) else { continue }
+            // state since workStart updated toolCalls [tool]
+            let parts = s.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: " ", maxSplits: 5).map(String.init)
+            guard parts.count >= 5, let since = Double(parts[1]), let ws = Double(parts[2]), let up = Double(parts[3]),
+                  let tools = Int(parts[4]) else { continue }
             if now - up > 12 * 3600 { try? fm.removeItem(at: url); continue }   // abandoned session
-            out.append(Session(id: f, state: parts[0], since: since, workStart: ws, updated: up, tool: parts.count > 4 ? parts[4] : ""))
+            out.append(Session(id: f, state: parts[0], since: since, workStart: ws, updated: up, tools: tools, tool: parts.count > 5 ? parts[5] : ""))
         }
         return out
     }
@@ -115,10 +117,9 @@ final class StatusModel {
         return .idle
     }
 
-    // MARK: Details (shown when you tap the mascot)
+    // MARK: Details (shown when you hold the mascot)
 
-    private let reader = TranscriptReader()
-    private var detailCache: (at: Double, sid: String?, details: SessionDetails?, limits: Limits?)?
+    private var detailCache: (at: Double, sid: String?, details: SessionDetails?)?
 
     /// The session the bar is currently about: the one driving the mood, else the most recent.
     var focusSession: Session? {
@@ -132,45 +133,61 @@ final class StatusModel {
         return (group.isEmpty ? sessions : group).max { $0.updated < $1.updated }
     }
 
-    func detailInfo() -> (SessionDetails?, Limits?) {
+    /// Lines the hook saved for a session: cwd, host bundle id, ancestor pids, project, branch.
+    private func metaLines(_ sid: String) -> [String] {
+        let meta = Self.dir.deletingLastPathComponent().appendingPathComponent("meta/\(sid)")
+        return (try? String(contentsOf: meta, encoding: .utf8))?.components(separatedBy: "\n") ?? []
+    }
+
+    func detailInfo() -> SessionDetails? {
         let now = CACurrentMediaTime()
-        let sid = focusSession?.id
-        if let c = detailCache, now - c.at < 1, c.sid == sid { return (c.details, c.limits) }
+        let session = focusSession
+        if let c = detailCache, now - c.at < 1, c.sid == session?.id { return c.details }
         var d: SessionDetails?
-        if let sid {
-            let meta = Self.dir.deletingLastPathComponent().appendingPathComponent("meta/\(sid)")
-            if let lines = (try? String(contentsOf: meta, encoding: .utf8))?.components(separatedBy: "\n"), lines.count > 1 {
-                var info = reader.details(transcript: lines[0]) ?? SessionDetails()
-                // Lines 5-6 come from the hook; a session last seen by an older hook only has its folder.
-                info.project = lines.count > 5 ? lines[4] : (lines[1] as NSString).lastPathComponent
-                info.branch = lines.count > 5 ? lines[5] : ""
-                d = info
+        if let session {
+            var info = SessionDetails()
+            let lines = metaLines(session.id)
+            if lines.count > 4 {
+                info.project = lines[3]
+                info.branch = lines[4]
+            } else if let cwd = lines.first, !cwd.isEmpty {
+                info.project = (cwd as NSString).lastPathComponent
             }
+            info.host = hostApp(for: session.id)?.localizedName ?? ""
+            info.tool = session.tool.isEmpty ? "" : Self.label(for: session.tool)
+            info.toolCalls = session.tools
+            let now = Date().timeIntervalSince1970
+            if session.workStart > 0 {
+                info.turnSeconds = (session.state == "working" || session.state == "waiting")
+                    ? now - session.workStart : max(0, session.since - session.workStart)
+            }
+            d = info
         }
-        var l: Limits?
-        if let sid, let d { l = Limits.read(sessionId: sid, details: d) }
-        detailCache = (now, sid, d, l)
-        return (d, l)
+        detailCache = (now, session?.id, d)
+        return d
     }
 
     // MARK: Jump to the session (tap)
 
-    /// Brings the app running the focus session to the front (Terminal, iTerm, VS Code, Claude...).
+    /// The app running a session (Kiro, Terminal, iTerm, VS Code...), worked out from the
+    /// process chain the hook saved, else from the bundle id the app passed down.
+    private func hostApp(for sid: String) -> NSRunningApplication? {
+        let lines = metaLines(sid)
+        // Walk up from the first ancestor still alive to the GUI app that owns it.
+        let pids = (lines.count > 2 ? lines[2] : "").split(separator: " ").compactMap { pid_t($0) }
+        if let live = pids.first(where: { kill($0, 0) == 0 }), let app = Self.guiApp(above: live) { return app }
+        if lines.count > 1, !lines[1].isEmpty {
+            return NSRunningApplication.runningApplications(withBundleIdentifier: lines[1]).first
+        }
+        return nil
+    }
+
+    /// Brings the app running the focus session to the front.
     func activateFocusApp() {
         var target: NSRunningApplication?
-        if let sid = focusSession?.id {
-            let meta = Self.dir.deletingLastPathComponent().appendingPathComponent("meta/\(sid)")
-            let lines = (try? String(contentsOf: meta, encoding: .utf8))?
-                .components(separatedBy: "\n") ?? []
-            // Walk up from the first ancestor still alive to the GUI app that owns it.
-            let pids = (lines.count > 3 ? lines[3] : "").split(separator: " ").compactMap { pid_t($0) }
-            if let live = pids.first(where: { kill($0, 0) == 0 }) { target = Self.guiApp(above: live) }
-            if target == nil, lines.count > 2, !lines[2].isEmpty {
-                target = NSRunningApplication.runningApplications(withBundleIdentifier: lines[2]).first
-            }
-        }
-        if target == nil {   // no session info: fall back to the Claude desktop app if it's open
-            target = NSRunningApplication.runningApplications(withBundleIdentifier: "com.anthropic.claudefordesktop").first
+        if let sid = focusSession?.id { target = hostApp(for: sid) }
+        if target == nil {   // no session info: fall back to the Kiro IDE if it's open
+            target = NSRunningApplication.runningApplications(withBundleIdentifier: "dev.kiro.desktop").first
         }
         target?.activate(options: [.activateIgnoringOtherApps, .activateAllWindows])
     }
@@ -204,7 +221,7 @@ final class StatusModel {
         case .waiting:
             let n = waiting.count
             return Scene(mood: .waiting, t: t, title: "Needs you",
-                         subtitle: n > 1 ? "\(n) sessions are asking for permission" : "Claude is asking for permission")
+                         subtitle: n > 1 ? "\(n) sessions are asking for permission" : "Kiro is asking for permission")
         case .working:
             let dots = String(repeating: ".", count: Int(t * 2.5) % 4)
             let w = working.sorted { $0.updated > $1.updated }
@@ -228,17 +245,28 @@ final class StatusModel {
         }
     }
 
+    /// Plain-words label for a Kiro tool. Names differ between the CLI (execute_bash), the IDE
+    /// (executeBash) and MCP servers (mcp_<server>_<tool>), so compare them in one normal form.
     static func label(for tool: String) -> String {
-        switch tool {
-        case "": return "Thinking"
-        case "Bash", "BashOutput", "KillShell": return "Running a command"
-        case "Edit", "MultiEdit", "Write", "NotebookEdit": return "Editing files"
-        case "Read": return "Reading files"
-        case "Grep", "Glob", "LS": return "Searching the code"
-        case "WebFetch", "WebSearch": return "Browsing the web"
-        case "Task", "Agent": return "Running a subagent"
-        case "TodoWrite": return "Planning"
-        default: return tool.hasPrefix("mcp__") ? "Using a tool" : tool
+        let key = tool.lowercased().replacingOccurrences(of: "_", with: "").replacingOccurrences(of: "-", with: "")
+        if key.isEmpty { return "Thinking" }
+        if key.hasPrefix("mcp") { return "Using a tool" }
+        switch key {
+        case "executebash", "executecmd", "shell", "bash", "controlbashprocess", "getprocessoutput", "useaws":
+            return "Running a command"
+        case "fswrite", "strreplace", "fsappend", "write", "editfile", "deletefile", "createhook", "semanticrename", "smartrelocate":
+            return "Editing files"
+        case "fsread", "readfile", "readcode", "readmultiplefiles", "read", "readdirectory":
+            return "Reading files"
+        case "grepsearch", "filesearch", "listdirectory", "glob", "grep", "ls", "codesearch", "getdiagnostics":
+            return "Searching the code"
+        case "webfetch", "websearch", "remotewebsearch":
+            return "Browsing the web"
+        case "invokesubagent", "usesubagent", "subagent", "delegate", "runworkflow", "task":
+            return "Running a subagent"
+        case "todolist", "taskstatus", "updatesessioninformation", "thinking", "introspect":
+            return "Planning"
+        default: return tool
         }
     }
 
@@ -250,16 +278,17 @@ final class StatusModel {
     }
 }
 
-// MARK: - Spinner verbs (the playful words Claude Code shows while it works)
+// MARK: - Spinner verbs (the playful words shown while Kiro works)
 
 enum SpinnerVerbs {
     // Only words of similar width (about 65-86 pt at the title font), so the subtitle column
     // stays tight: no gap left by one very long word, no tiny ones that look lost.
+    // The count must not be a multiple of 11 (see `scene()`).
     static let all = [
-        "Forging", "Herding", "Stewing", "Brewing", "Ideating", "Crafting", "Honking",
-        "Hustling", "Whirring", "Thinking", "Clauding", "Doodling", "Noodling", "Hatching",
-        "Finagling", "Churning", "Shucking", "Puttering", "Tinkering", "Moseying", "Conjuring",
-        "Mustering", "Wrangling", "Pondering", "Crunching", "Cogitating", "Marinating", "Simmering",
+        "Haunting", "Conjuring", "Summoning", "Hovering", "Drifting", "Floating", "Whispering",
+        "Brewing", "Thinking", "Planning", "Crafting", "Speccing", "Spooking", "Wafting",
+        "Lurking", "Pondering", "Weaving", "Tinkering", "Mustering", "Wrangling", "Simmering",
+        "Cogitating", "Marinating", "Noodling", "Doodling", "Puttering", "Moseying", "Ideating",
     ]
 }
 
@@ -271,7 +300,7 @@ final class MascotView: NSView {
     var onTap: (() -> Void)?
     var onLongPress: (() -> Void)?
     private var swallowTap = false
-    /// Full bar only: show model / context / usage instead of the status text.
+    /// Full bar only: show session details instead of the status text.
     var detailsUntil: Double = 0
     var showingDetails: Bool { !compact && CACurrentMediaTime() < detailsUntil }
     func toggleDetails() { detailsUntil = showingDetails ? 0 : CACurrentMediaTime() + 15 }
@@ -311,8 +340,7 @@ final class MascotView: NSView {
         guard let c = NSGraphicsContext.current?.cgContext else { return }
         if showingDetails {
             Renderer.draw(c, bounds: NSRect(x: 0, y: 0, width: 46, height: bounds.height), scene: model.scene(), compact: true)
-            let (d, l) = model.detailInfo()
-            DetailsRenderer.draw(c, bounds: bounds, details: d, limits: l)
+            DetailsRenderer.draw(c, bounds: bounds, details: model.detailInfo())
         } else {
             Renderer.draw(c, bounds: bounds, scene: model.scene(), compact: compact)
         }
@@ -323,8 +351,8 @@ final class MascotView: NSView {
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NSMenuDelegate {
     let model = StatusModel()
-    let trayId = NSTouchBarItem.Identifier("com.touchbarclaude.tray")
-    let mainId = NSTouchBarItem.Identifier("com.touchbarclaude.main")
+    let trayId = NSTouchBarItem.Identifier("com.touchbarkiro.tray")
+    let mainId = NSTouchBarItem.Identifier("com.touchbarkiro.main")
     var bar: NSTouchBar!
     var trayView: MascotView!
     var fullView: MascotView!
@@ -333,7 +361,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
     let statusLine = NSMenuItem(title: "", action: nil, keyEquivalent: "")
 
     /// Bring the bar back on every status change, Ready included. Closing it with ✕ (or Hide)
-    /// still works: it stays closed until Claude's status next changes.
+    /// still works: it stays closed until Kiro's status next changes.
     var keepShowing: Bool {
         get { UserDefaults.standard.object(forKey: "keepShowing") as? Bool ?? true }
         set { UserDefaults.standard.set(newValue, forKey: "keepShowing") }
@@ -384,7 +412,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
         fullView.widthAnchor.constraint(equalToConstant: MascotView.fullWidth).isActive = true
         trayView = MascotView(model: model, compact: true)
         trayView.widthAnchor.constraint(equalToConstant: 46).isActive = true
-        // Tap: jump to the app running Claude. Long-press: model / context / usage details.
+        // Tap: jump to the app running Kiro. Long-press: session details.
         trayView.onTap = { [weak self] in self?.showBar() }
         trayView.onLongPress = { [weak self] in
             self?.showBar()
@@ -468,13 +496,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
         let p = menu.addItem(withTitle: "Preview animation", action: nil, keyEquivalent: "")
         menu.setSubmenu(previewMenu, for: p)
         menu.addItem(.separator())
-        menu.addItem(withTitle: "Quit Touchbar Claude", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        menu.addItem(withTitle: "Quit Touchbar Kiro", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         statusItem.menu = menu
     }
 
     func menuWillOpen(_ menu: NSMenu) {
         let s = model.scene()
-        statusLine.title = "\(s.title.trimmingCharacters(in: CharacterSet(charactersIn: "."))) — \(s.subtitle)"
+        statusLine.title = "\(s.title.trimmingCharacters(in: CharacterSet(charactersIn: "."))) · \(s.subtitle)"
     }
 
     @objc private func toggleAuto(_ sender: NSMenuItem) {
@@ -498,7 +526,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
     }
 }
 
-// `TouchbarClaude --version` style CLI flags are not needed; just run the app.
+// No command-line flags: just run the app.
 let app = NSApplication.shared
 let delegate = AppDelegate()
 app.delegate = delegate

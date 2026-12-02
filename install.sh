@@ -1,71 +1,48 @@
 #!/bin/sh
-# Builds Touchbar Claude, installs the Claude Code hooks, and (optionally) starts it at login.
+# Builds Touchbar Kiro, installs the Kiro hooks, and (optionally) starts it at login.
 #   ./install.sh            build + hooks + launch
-#   ./install.sh --login    also start Touchbar Claude automatically when you log in
+#   ./install.sh --login    also start Touchbar Kiro automatically when you log in
 #   ./install.sh --uninstall
 set -e
 cd "$(dirname "$0")"
-HOOK_DIR="$HOME/.claude/claudebar"
-SETTINGS="$HOME/.claude/settings.json"
-AGENT="$HOME/Library/LaunchAgents/com.touchbarclaude.app.plist"
+ROOT="$HOME/.kiro/touchbar"
+HOOKS="$HOME/.kiro/hooks"
+AGENT="$HOME/Library/LaunchAgents/com.touchbarkiro.app.plist"
 
 if [ "$1" = "--uninstall" ]; then
-  python3 - "$SETTINGS" remove <<'PY'
-import json, sys
-p = sys.argv[1]
-s = json.load(open(p))
-hooks = s.get("hooks", {})
-for ev in list(hooks):
-    hooks[ev] = [g for g in hooks[ev] if not any("claudebar-hook" in h.get("command", "") for h in g.get("hooks", []))]
-    if not hooks[ev]: del hooks[ev]
-if not hooks: s.pop("hooks", None)
-if "claudebar" in s.get("statusLine", {}).get("command", ""): s.pop("statusLine")
-json.dump(s, open(p, "w"), indent=2)
-PY
+  rm -f "$HOOKS/touchbar-kiro.json" "$HOOKS/touchbar-kiro-permission.json" "$HOOKS/touchbar-kiro-end.json"
   launchctl unload "$AGENT" 2>/dev/null || true
-  rm -f "$AGENT"; pkill -x TouchbarClaude || true
-  rm -rf "$HOOK_DIR"
-  echo "Touchbar Claude removed."
+  rm -f "$AGENT"; pkill -x TouchbarKiro || true
+  rm -rf "$ROOT"
+  echo "Touchbar Kiro removed."
   exit 0
 fi
 
 ./build.sh
-mkdir -p "$HOOK_DIR"
-cp hooks/claudebar-hook.sh "$HOOK_DIR/claudebar-hook.sh"
-chmod +x "$HOOK_DIR/claudebar-hook.sh"
-cp hooks/claudebar-statusline.sh "$HOOK_DIR/claudebar-statusline.sh"
-chmod +x "$HOOK_DIR/claudebar-statusline.sh"
+mkdir -p "$ROOT" "$HOOKS"
+cp hooks/kiro-hook.sh "$ROOT/kiro-hook.sh"
+chmod +x "$ROOT/kiro-hook.sh"
 
-[ -f "$SETTINGS" ] && cp "$SETTINGS" "$SETTINGS.claudebar-backup"
-python3 - "$SETTINGS" <<'PY'
-import json, os, sys
-p = sys.argv[1]
-s = json.load(open(p)) if os.path.exists(p) else {}
-cmd = lambda st: '"$HOME/.claude/claudebar/claudebar-hook.sh" ' + st
-wanted = [
-    ("SessionStart", None, "idle"),
-    ("UserPromptSubmit", None, "working"),
-    ("PreToolUse", "*", "working"),
-    ("PostToolUse", "*", "working"),
-    ("Notification", "permission_prompt", "waiting"),
-    ("Stop", None, "done"),
-    ("SessionEnd", None, "end"),
-]
-hooks = s.setdefault("hooks", {})
-for ev, matcher, st in wanted:
-    groups = [g for g in hooks.get(ev, []) if not any("claudebar-hook" in h.get("command", "") for h in g.get("hooks", []))]
-    g = {"hooks": [{"type": "command", "command": cmd(st), "timeout": 5}]}
-    if matcher: g = {"matcher": matcher, **g}
-    groups.append(g)
-    hooks[ev] = groups
-# Status line: only claim it if you don't already have one (it prints nothing).
-if "statusLine" not in s:
-    s["statusLine"] = {"type": "command", "command": '"$HOME/.claude/claudebar/claudebar-statusline.sh"'}
-elif "claudebar" not in s["statusLine"].get("command", ""):
-    print("You already have a statusLine, so plan usage % won't be shown on the Touch Bar.")
-json.dump(s, open(p, "w"), indent=2)
-print("Hooks installed in", p)
-PY
+# One file per group, so an older Kiro that doesn't know a trigger skips only that file.
+# Global hooks (~/.kiro/hooks) run in every workspace, in both the Kiro IDE and the Kiro CLI.
+hook() { # name trigger state
+  printf '    {\n      "name": "Touchbar Kiro: %s",\n      "trigger": "%s",\n      "action": { "type": "command", "command": "\\"$HOME/.kiro/touchbar/kiro-hook.sh\\" %s" },\n      "timeout": 5\n    }' "$1" "$2" "$3"
+}
+{
+  printf '{\n  "version": "v1",\n  "hooks": [\n'
+  hook "session start" SessionStart idle; printf ',\n'
+  hook "prompt" UserPromptSubmit prompt; printf ',\n'
+  hook "before tool" PreToolUse tool; printf ',\n'
+  hook "after tool" PostToolUse tooldone; printf ',\n'
+  hook "stop" Stop done; printf '\n'
+  printf '  ]\n}\n'
+} > "$HOOKS/touchbar-kiro.json"
+{ printf '{\n  "version": "v1",\n  "hooks": [\n'; hook "needs permission" PermissionRequest waiting; printf '\n  ]\n}\n'; } > "$HOOKS/touchbar-kiro-permission.json"
+{ printf '{\n  "version": "v1",\n  "hooks": [\n'; hook "session end" SessionEnd end; printf '\n  ]\n}\n'; } > "$HOOKS/touchbar-kiro-end.json"
+for f in "$HOOKS"/touchbar-kiro*.json; do
+  python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "$f"
+done
+echo "Hooks installed in $HOOKS"
 
 if [ "$1" = "--login" ]; then
   mkdir -p "$HOME/Library/LaunchAgents"
@@ -73,17 +50,17 @@ if [ "$1" = "--login" ]; then
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-  <key>Label</key><string>com.touchbarclaude.app</string>
-  <key>ProgramArguments</key><array><string>$(pwd)/build/Touchbar Claude.app/Contents/MacOS/TouchbarClaude</string></array>
+  <key>Label</key><string>com.touchbarkiro.app</string>
+  <key>ProgramArguments</key><array><string>$(pwd)/build/Touchbar Kiro.app/Contents/MacOS/TouchbarKiro</string></array>
   <key>RunAtLoad</key><true/>
 </dict></plist>
 PLIST
   launchctl unload "$AGENT" 2>/dev/null || true
   launchctl load "$AGENT"
-  echo "Touchbar Claude will start at login."
+  echo "Touchbar Kiro will start at login."
 fi
 
-pkill -x TouchbarClaude 2>/dev/null || true
+pkill -x TouchbarKiro 2>/dev/null || true
 sleep 0.5
-open "build/Touchbar Claude.app"
-echo "Touchbar Claude is running. Look at your Touch Bar."
+open "build/Touchbar Kiro.app"
+echo "Touchbar Kiro is running. Look at your Touch Bar."
